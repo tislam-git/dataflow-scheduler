@@ -45,6 +45,7 @@ namespace mlir::ktdf {
 FailureOr<SmallVector<unsigned>> findReductionSimdDims(
     linalg::GenericOp generic_op, int64_t simd_elements,
     function_ref<InFlightDiagnostic()> emit_error) {
+  if (generic_op.getInputs().empty()) return SmallVector<unsigned>();
   auto input_type =
       dyn_cast<ShapedType>(generic_op.getInputs().front().getType());
   if (!input_type || !input_type.hasRank()) return SmallVector<unsigned>();
@@ -97,6 +98,7 @@ FailureOr<SmallVector<unsigned>> findReductionSimdDims(
 FailureOr<SmallVector<unsigned>> findReductionSimdDims(
     linalg::GenericOp generic_op, ktdf_arch::ExecutionUnitOp compute,
     function_ref<InFlightDiagnostic()> emit_error) {
+  if (generic_op.getInputs().empty()) return SmallVector<unsigned>();
   auto input_type = cast<ShapedType>(generic_op.getInputs().front().getType());
   return findReductionSimdDims(
       generic_op,
@@ -132,6 +134,40 @@ ktdf_arch::ExecutionUnitOp findDefaultComputeUnit(
     compute = unit;
   }
   return compute;
+}
+
+// ---------------------------------------------------------------------------
+// findFifoInOperandIdx / getFifoInOperand
+// ---------------------------------------------------------------------------
+std::optional<unsigned> findFifoInOperandIdx(linalg::GenericOp generic_op) {
+  unsigned num_inputs = generic_op.getInputs().size();
+  if (num_inputs > 0) return 0;
+  for (auto [i, out] : llvm::enumerate(generic_op.getOutputs())) {
+    Value base = out;
+    if (auto slice = base.getDefiningOp<tensor::ExtractSliceOp>())
+      base = slice.getSource();
+    if (base.getDefiningOp<ktdf::ReadFromFifoOp>()) return num_inputs + i;
+  }
+  return std::nullopt;
+}
+
+Value getFifoInOperand(linalg::GenericOp generic_op, unsigned idx) {
+  unsigned num_inputs = generic_op.getInputs().size();
+  return idx < num_inputs ? generic_op.getInputs()[idx]
+                          : generic_op.getOutputs()[idx - num_inputs];
+}
+
+// ---------------------------------------------------------------------------
+// getIterArgOutputIndices
+// ---------------------------------------------------------------------------
+SmallVector<unsigned> getIterArgOutputIndices(linalg::GenericOp generic_op) {
+  SmallVector<unsigned> indices;
+  for (auto [i, out] : llvm::enumerate(generic_op.getOutputs())) {
+    auto arg = dyn_cast<BlockArgument>(out);
+    if (arg && isa<scf::ForOp>(arg.getOwner()->getParentOp()))
+      indices.push_back(i);
+  }
+  return indices;
 }
 
 // ---------------------------------------------------------------------------
