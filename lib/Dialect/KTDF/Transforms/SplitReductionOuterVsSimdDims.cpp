@@ -124,7 +124,11 @@ static bool isEligible(linalg::GenericOp generic_op) {
     if (it == utils::IteratorType::reduction) ++num_reductions;
   if (num_reductions < 2) return false;
 
-  if (!isa<RankedTensorType>(generic_op.getInputs().front().getType()))
+  // Skip output-only generics (empty ins()) which do not have an input tensor
+  // to inspect; they are handled by ReductionLoopExposure's output-only loop
+  // path.
+  if (generic_op.getInputs().empty() ||
+      !isa<RankedTensorType>(generic_op.getInputs().front().getType()))
     return false;
 
   // FIXME: Current implementation leads to invalid IR when processing
