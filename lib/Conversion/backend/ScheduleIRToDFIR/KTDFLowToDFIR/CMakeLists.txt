@@ -1,4 +1,5 @@
 add_dataflow_scheduler_library(DataflowSchedulerKTDFLowToDFIR
+    FoldSubViews.cpp
     KTDFLowToDFIR.cpp
     LogicalMemoryViewBuilder.cpp
     OperationLowerings.cpp
@@ -45,6 +46,7 @@ add_dataflow_scheduler_library(DataflowSchedulerKTDFLowToDFIR
     MLIRBufferizationDialect
     MLIRFuncDialect
     MLIRIR
+    MLIRMemRefDialect
     MLIRMathDialect
     MLIRPass
     MLIRSCFDialect
