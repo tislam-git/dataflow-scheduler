@@ -12,6 +12,7 @@ add_dataflow_scheduler_library(DataflowSchedulerTransforms
     AffineMinCanonicalization.cpp
     NonContiguousTransfersLegalization.cpp
     ApplyDevicePatterns.cpp
+    ChunkWideAccesses.cpp
     DoubleBuffering.cpp
     EnsureDeviceDeclaration.cpp
     FoldFifoRelayStages.cpp
