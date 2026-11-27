@@ -12,7 +12,6 @@
 // CHECK:         scf.for %[[B:[a-z0-9_]+]] = %{{.+}} to %{{.+}} step %{{.+}} {
 // CHECK-NEXT:      %[[C0:[a-z0-9_]+]] = arith.constant 0 : index
 // CHECK-NEXT:      %[[C1:[a-z0-9_]+]] = arith.constant 1 : index
-// CHECK-NEXT:      %[[LAST:[a-z0-9_]+]] = arith.constant 255 : index
 // CHECK-NEXT:      ktdf.pipeline {
 // CHECK-NEXT:        %[[S:[0-9]+]]:4 = ktdf.private -> (!ktdf.fifo.slot<"L1LU" -> "SFU", 64xf16>, !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, !ktdf.token, !ktdf.token) {
 // CHECK-NEXT:          ktdf.fifo.allocate() -> !ktdf.fifo.slot<"L1LU" -> "SFU", 64xf16>
@@ -26,28 +25,19 @@
 // CHECK-NEXT:        ktdf.stage depends_in(%[[S]]#2) depends_out(%[[S]]#3) {
 // CHECK-NEXT:          %[[SEED:[a-z0-9_]+]] = tensor.empty() : tensor<1x64xf16>
 // CHECK-NEXT:          %[[CN:[a-z0-9_]+]] = arith.constant 256 : index
-// CHECK-NEXT:          %{{.+}} = scf.for %[[CR:[a-z0-9_]+]] = %[[C0]] to %[[CN]] step %[[C1]] iter_args(%[[ACC:[a-z0-9_]+]] = %[[SEED]]) -> (tensor<1x64xf16>) {
+// CHECK-NEXT:          %[[RES:[a-z0-9_]+]] = scf.for %[[CR:[a-z0-9_]+]] = %[[C0]] to %[[CN]] step %[[C1]] iter_args(%[[ACC:[a-z0-9_]+]] = %[[SEED]]) -> (tensor<1x64xf16>) {
 // CHECK-NEXT:            %[[X:[a-z0-9_]+]] = ktdf.read_from_fifo %[[S]]#0 : <"L1LU" -> "SFU", 64xf16> -> tensor<1x1x64xf16>
 // CHECK-NEXT:            %[[R:[a-z0-9_]+]] = linalg.generic {indexing_maps = [#[[$COL_IN]], #[[$COL_OUT]]], iterator_types = ["parallel", "parallel", "reduction"]} ins(%[[X]] : tensor<1x1x64xf16>) outs(%[[ACC]] : tensor<1x64xf16>) {
 // CHECK-NEXT:            ^bb0(%[[A:[a-z0-9_]+]]: f16, %[[O:[a-z0-9_]+]]: f16):
 // CHECK-NEXT:              %[[ADD:[a-z0-9_]+]] = arith.addf %[[A]], %[[O]] : f16
 // CHECK-NEXT:              linalg.yield %[[ADD]] : f16
 // CHECK-NEXT:            } -> tensor<1x64xf16>
-// CHECK-NEXT:            %[[ISLAST:[a-z0-9_]+]] = arith.cmpi eq, %[[CR]], %[[LAST]] : index
-// CHECK-NEXT:            scf.if %[[ISLAST]] {
-// CHECK-NEXT:              ktdf.write_to_fifo %[[R]], %[[S]]#1 : tensor<1x64xf16>, <"SFU" -> "L1SU", 64xf16>
-// CHECK-NEXT:            }
 // CHECK-NEXT:            scf.yield %[[R]] : tensor<1x64xf16>
 // CHECK-NEXT:          } {loop_type = #ktdf.loop_type<reduction_loop>}
+// CHECK-NEXT:          ktdf.write_to_fifo %[[RES]], %[[S]]#1 : tensor<1x64xf16>, <"SFU" -> "L1SU", 64xf16>
 // CHECK-NEXT:        } {applicable_units = ["SFU"]}
 // CHECK-NEXT:        ktdf.stage depends_in(%[[S]]#3) depends_out(none) {
-// CHECK-NEXT:          %[[SN:[a-z0-9_]+]] = arith.constant 256 : index
-// CHECK-NEXT:          scf.for %[[SR:[a-z0-9_]+]] = %[[C0]] to %[[SN]] step %[[C1]] {
-// CHECK-NEXT:            %[[SLAST:[a-z0-9_]+]] = arith.cmpi eq, %[[SR]], %[[LAST]] : index
-// CHECK-NEXT:            scf.if %[[SLAST]] {
-// CHECK-NEXT:              ktdf.data_transfer from %[[S]]#1 size [64] to %[[DST]][%[[B]], 0, 0] size [1, 1, 64] : !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, memref<2x1x64xf16, "L1">
-// CHECK-NEXT:            }
-// CHECK-NEXT:          } {loop_type = #ktdf.loop_type<reduction_loop>}
+// CHECK-NEXT:          ktdf.data_transfer from %[[S]]#1 size [64] to %[[DST]][%[[B]], 0, 0] size [1, 1, 64] : !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, memref<2x1x64xf16, "L1">
 // CHECK-NEXT:        } {applicable_units = ["L1SU"]}
 // CHECK-NEXT:      }
 // CHECK-NEXT:    }
@@ -102,7 +92,6 @@ module {
 // CHECK:         scf.for %[[B:[a-z0-9_]+]] = %{{.+}} to %{{.+}} step %{{.+}} {
 // CHECK-NEXT:      %[[C0:[a-z0-9_]+]] = arith.constant 0 : index
 // CHECK-NEXT:      %[[C1:[a-z0-9_]+]] = arith.constant 1 : index
-// CHECK-NEXT:      %[[LAST:[a-z0-9_]+]] = arith.constant 255 : index
 // CHECK-NEXT:      ktdf.pipeline {
 // CHECK-NEXT:        %[[S:[0-9]+]]:4 = ktdf.private -> (!ktdf.fifo.slot<"L1LU" -> "SFU", 64xf16>, !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, !ktdf.token, !ktdf.token) {
 // CHECK-NEXT:          ktdf.fifo.allocate() -> !ktdf.fifo.slot<"L1LU" -> "SFU", 64xf16>
@@ -116,28 +105,19 @@ module {
 // CHECK-NEXT:        ktdf.stage depends_in(%[[S]]#2) depends_out(%[[S]]#3) {
 // CHECK-NEXT:          %[[SEED:[a-z0-9_]+]] = tensor.empty() : tensor<1x64xf16>
 // CHECK-NEXT:          %[[CN:[a-z0-9_]+]] = arith.constant 256 : index
-// CHECK-NEXT:          %{{.+}} = scf.for %[[CR:[a-z0-9_]+]] = %[[C0]] to %[[CN]] step %[[C1]] iter_args(%[[ACC:[a-z0-9_]+]] = %[[SEED]]) -> (tensor<1x64xf16>) {
+// CHECK-NEXT:          %[[RES:[a-z0-9_]+]] = scf.for %[[CR:[a-z0-9_]+]] = %[[C0]] to %[[CN]] step %[[C1]] iter_args(%[[ACC:[a-z0-9_]+]] = %[[SEED]]) -> (tensor<1x64xf16>) {
 // CHECK-NEXT:            %[[X:[a-z0-9_]+]] = ktdf.read_from_fifo %[[S]]#0 : <"L1LU" -> "SFU", 64xf16> -> tensor<1x64xf16>
 // CHECK-NEXT:            %[[R:[a-z0-9_]+]] = linalg.generic {indexing_maps = [#[[$RANK_IN]], #[[$RANK_OUT]]], iterator_types = ["parallel", "parallel", "reduction"]} ins(%[[X]] : tensor<1x64xf16>) outs(%[[ACC]] : tensor<1x64xf16>) {
 // CHECK-NEXT:            ^bb0(%[[A:[a-z0-9_]+]]: f16, %[[O:[a-z0-9_]+]]: f16):
 // CHECK-NEXT:              %[[ADD:[a-z0-9_]+]] = arith.addf %[[A]], %[[O]] : f16
 // CHECK-NEXT:              linalg.yield %[[ADD]] : f16
 // CHECK-NEXT:            } -> tensor<1x64xf16>
-// CHECK-NEXT:            %[[ISLAST:[a-z0-9_]+]] = arith.cmpi eq, %[[CR]], %[[LAST]] : index
-// CHECK-NEXT:            scf.if %[[ISLAST]] {
-// CHECK-NEXT:              ktdf.write_to_fifo %[[R]], %[[S]]#1 : tensor<1x64xf16>, <"SFU" -> "L1SU", 64xf16>
-// CHECK-NEXT:            }
 // CHECK-NEXT:            scf.yield %[[R]] : tensor<1x64xf16>
 // CHECK-NEXT:          } {loop_type = #ktdf.loop_type<reduction_loop>}
+// CHECK-NEXT:          ktdf.write_to_fifo %[[RES]], %[[S]]#1 : tensor<1x64xf16>, <"SFU" -> "L1SU", 64xf16>
 // CHECK-NEXT:        } {applicable_units = ["SFU"]}
 // CHECK-NEXT:        ktdf.stage depends_in(%[[S]]#3) depends_out(none) {
-// CHECK-NEXT:          %[[SN:[a-z0-9_]+]] = arith.constant 256 : index
-// CHECK-NEXT:          scf.for %[[SR:[a-z0-9_]+]] = %[[C0]] to %[[SN]] step %[[C1]] {
-// CHECK-NEXT:            %[[SLAST:[a-z0-9_]+]] = arith.cmpi eq, %[[SR]], %[[LAST]] : index
-// CHECK-NEXT:            scf.if %[[SLAST]] {
-// CHECK-NEXT:              ktdf.data_transfer from %[[S]]#1 size [64] to %[[DST]][%[[B]], 0, 0] size [1, 1, 64] : !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, memref<2x1x64xf16, "L1">
-// CHECK-NEXT:            }
-// CHECK-NEXT:          } {loop_type = #ktdf.loop_type<reduction_loop>}
+// CHECK-NEXT:          ktdf.data_transfer from %[[S]]#1 size [64] to %[[DST]][%[[B]], 0, 0] size [1, 1, 64] : !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, memref<2x1x64xf16, "L1">
 // CHECK-NEXT:        } {applicable_units = ["L1SU"]}
 // CHECK-NEXT:      }
 // CHECK-NEXT:    }
