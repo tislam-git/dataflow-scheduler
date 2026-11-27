@@ -667,10 +667,15 @@ struct LowerMemRefCopyFromFifoPattern
         return rewriter.notifyMatchFailure(
             copy_op, "source has no static shape to load as one vector");
       }
+      mlir::Value load_source = stored;
+      while (auto view =
+                 load_source.getDefiningOp<mlir::ViewLikeOpInterface>()) {
+        load_source = view.getViewSource();
+      }
       stored = emitVectorLoad(rewriter, loc,
                               mlir::VectorType::get({buffer.getNumElements()},
                                                     buffer.getElementType()),
-                              stored);
+                              load_source);
     }
 
     emitVectorStore(rewriter, loc, stored, copy_op.getTarget());
