@@ -53,7 +53,6 @@
 // CHECK-NEXT:                 %[[ANDI_0:.*]] = arith.andi %[[CMPI_0]], %[[CMPI_1]] : i1
 // CHECK-NEXT:                 %[[CONSTANT_7:.*]] = arith.constant 0 : index
 // CHECK-NEXT:                 %[[CONSTANT_8:.*]] = arith.constant 1 : index
-// CHECK-NEXT:                 %[[CONSTANT_9:.*]] = arith.constant 63 : index
 // CHECK-NEXT:                 ktdf.pipeline {
 // CHECK-NEXT:                   %[[PRIVATE_1:.*]]:5 = ktdf.private -> (!ktdf.fifo.slot<"L1LU" -> "SFU", 64xf16>, !ktdf.fifo.slot<"L1LU" -> "SFU", 64xf16>, !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, !ktdf.token, !ktdf.token) {
 // CHECK-NEXT:                     %[[FIFO_0:.*]] = ktdf.fifo.allocate() -> !ktdf.fifo.slot<"L1LU" -> "SFU", 64xf16>
@@ -85,23 +84,14 @@
 // CHECK-NEXT:                         %[[ADDF_0:.*]] = arith.addf %[[VAL_11]], %[[VAL_12]] : f16
 // CHECK-NEXT:                         linalg.yield %[[ADDF_0]] : f16
 // CHECK-NEXT:                       } -> tensor<64xf16>
-// CHECK-NEXT:                       %[[CMPI_2:.*]] = arith.cmpi eq, %[[VAL_9]], %[[CONSTANT_9]] : index
-// CHECK-NEXT:                       scf.if %[[CMPI_2]] {
-// CHECK-NEXT:                         ktdf.write_to_fifo %[[GENERIC_0]], %[[VAL_8]]#2 : tensor<64xf16>, <"SFU" -> "L1SU", 64xf16>
-// CHECK-NEXT:                       }
 // CHECK-NEXT:                       scf.yield %[[GENERIC_0]] : tensor<64xf16>
 // CHECK-NEXT:                     } {loop_type = #ktdf.loop_type<reduction_loop>}
+// CHECK-NEXT:                     ktdf.write_to_fifo %[[FOR_0]], %[[VAL_8]]#2 : tensor<64xf16>, <"SFU" -> "L1SU", 64xf16>
 // CHECK-NEXT:                   } {applicable_units = ["SFU"]}
 // CHECK-NEXT:                   ktdf.stage depends_in(%[[VAL_13:.*]]#4) depends_out(none) {
-// CHECK-NEXT:                     %[[CONSTANT_12:.*]] = arith.constant 64 : index
-// CHECK-NEXT:                     scf.for %[[VAL_14:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_12]] step %[[CONSTANT_8]] {
-// CHECK-NEXT:                       %[[SUBI_1:.*]] = arith.subi %[[VAL_3]], %[[CONSTANT_3]] : index
-// CHECK-NEXT:                       %[[DIVSI_1:.*]] = arith.divsi %[[SUBI_1]], %[[CONSTANT_4]] : index
-// CHECK-NEXT:                       %[[CMPI_3:.*]] = arith.cmpi eq, %[[VAL_14]], %[[CONSTANT_9]] : index
-// CHECK-NEXT:                       scf.if %[[CMPI_3]] {
-// CHECK-NEXT:                         ktdf.data_transfer from %[[VAL_13]]#2 size [64] to %[[VAL_2]]#1{{\[}}%[[DIVSI_1]], %[[CONSTANT_3]]] size [1, 64] : !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, memref<1x64xf16, "L1">
-// CHECK-NEXT:                       }
-// CHECK-NEXT:                     } {loop_type = #ktdf.loop_type<reduction_loop>}
+// CHECK-NEXT:                     %[[SUBI_1:.*]] = arith.subi %[[VAL_3]], %[[CONSTANT_3]] : index
+// CHECK-NEXT:                     %[[DIVSI_1:.*]] = arith.divsi %[[SUBI_1]], %[[CONSTANT_4]] : index
+// CHECK-NEXT:                     ktdf.data_transfer from %[[VAL_13]]#2 size [64] to %[[VAL_2]]#1{{\[}}%[[DIVSI_1]], %[[CONSTANT_3]]] size [1, 64] : !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, memref<1x64xf16, "L1">
 // CHECK-NEXT:                   } {applicable_units = ["L1SU"]}
 // CHECK-NEXT:                 }
 // CHECK-NEXT:               }

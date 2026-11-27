@@ -17,7 +17,6 @@
 // CHECK-SAME:      %[[ARG1:.*]]: memref<8x32x2xf16, "L1">) {
 // CHECK-NEXT:     %[[CONSTANT_0:.*]] = arith.constant 0 : index
 // CHECK-NEXT:     %[[CONSTANT_1:.*]] = arith.constant 1 : index
-// CHECK-NEXT:     %[[CONSTANT_2:.*]] = arith.constant 63 : index
 // CHECK-NEXT:     ktdf.pipeline {
 // CHECK-NEXT:       %[[PRIVATE_0:.*]]:4 = ktdf.private -> (!ktdf.fifo.slot<"L1LU" -> "SFU", 512xf16>, !ktdf.fifo.slot<"SFU" -> "L1SU", 512xf16>, !ktdf.token, !ktdf.token) {
 // CHECK-NEXT:         %[[FIFO_0:.*]] = ktdf.fifo.allocate() -> !ktdf.fifo.slot<"L1LU" -> "SFU", 512xf16>
@@ -42,21 +41,12 @@
 // CHECK-NEXT:             %[[ADDF_0:.*]] = arith.addf %[[VAL_5]], %[[VAL_6]] : f16
 // CHECK-NEXT:             linalg.yield %[[ADDF_0]] : f16
 // CHECK-NEXT:           } -> tensor<8x32x2xf16>
-// CHECK-NEXT:           %[[CMPI_0:.*]] = arith.cmpi eq, %[[VAL_3]], %[[CONSTANT_2]] : index
-// CHECK-NEXT:           scf.if %[[CMPI_0]] {
-// CHECK-NEXT:             ktdf.write_to_fifo %[[GENERIC_0]], %[[VAL_2]]#1 : tensor<8x32x2xf16>, <"SFU" -> "L1SU", 512xf16>
-// CHECK-NEXT:           }
 // CHECK-NEXT:           scf.yield %[[GENERIC_0]] : tensor<8x32x2xf16>
 // CHECK-NEXT:         } {loop_type = #ktdf.loop_type<reduction_loop>}
+// CHECK-NEXT:         ktdf.write_to_fifo %[[FOR_0]], %[[VAL_2]]#1 : tensor<8x32x2xf16>, <"SFU" -> "L1SU", 512xf16>
 // CHECK-NEXT:       } {applicable_units = ["SFU"]}
 // CHECK-NEXT:       ktdf.stage depends_in(%[[VAL_7:.*]]#3) depends_out(none) {
-// CHECK-NEXT:         %[[CONSTANT_5:.*]] = arith.constant 64 : index
-// CHECK-NEXT:         scf.for %[[VAL_8:.*]] = %[[CONSTANT_0]] to %[[CONSTANT_5]] step %[[CONSTANT_1]] {
-// CHECK-NEXT:           %[[CMPI_1:.*]] = arith.cmpi eq, %[[VAL_8]], %[[CONSTANT_2]] : index
-// CHECK-NEXT:           scf.if %[[CMPI_1]] {
-// CHECK-NEXT:             ktdf.data_transfer from %[[VAL_7]]#1 size [512] to %[[ARG1]][0, 0, 0] size [8, 32, 2] : !ktdf.fifo.slot<"SFU" -> "L1SU", 512xf16>, memref<8x32x2xf16, "L1">
-// CHECK-NEXT:           }
-// CHECK-NEXT:         } {loop_type = #ktdf.loop_type<reduction_loop>}
+// CHECK-NEXT:         ktdf.data_transfer from %[[VAL_7]]#1 size [512] to %[[ARG1]][0, 0, 0] size [8, 32, 2] : !ktdf.fifo.slot<"SFU" -> "L1SU", 512xf16>, memref<8x32x2xf16, "L1">
 // CHECK-NEXT:       } {applicable_units = ["L1SU"]}
 // CHECK-NEXT:     }
 // CHECK-NEXT:     return

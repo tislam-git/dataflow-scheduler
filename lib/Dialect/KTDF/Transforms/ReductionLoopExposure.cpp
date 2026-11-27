@@ -50,16 +50,17 @@
 //        emitted before the outermost loop.
 //      - Each loop level carries the accumulator as iter_args; the value
 //        threads down to the innermost loop where linalg.generic runs.
-//      - When the generic writes to a FIFO directly, write_to_fifo is wrapped
-//        in scf.if (all ivs == last) in the innermost loop body.
+//      - When the generic writes to a FIFO directly, write_to_fifo is emitted
+//        once, right after the outermost loop.
 //      - When the generic feeds downstream ops (e.g. a SIMD reduction
 //        after SplitReductionOuterVsSimdDims), uses of the original generic are
 //        replaced with the outermost loop results.
 //      - The outermost loop is tagged {loop_type = reduction_loop}.
 //   9. Find the conditional-store stage via StageFactory::findStoreStage
 //      (downstream of compute via depends_out/depends_in token chain).
-//      Wrap its data_transfer in scf.if (all ivs == last) inside the
-//      innermost already-created scf.for.
+//      It is left as it is: the compute stage writes the final result once,
+//      so the store runs once, after the reduction loop nest, with no loop and
+//      no guard.
 //
 //===----------------------------------------------------------------------===//
 
@@ -503,22 +504,6 @@ Value findFifoInTransfer(ktdf::PipelineOp inner_pipeline,
 }
 
 // ---------------------------------------------------------------------------
-// Build an i1 value that is true only when every iv[i] == last[i].
-// ---------------------------------------------------------------------------
-Value buildAllLast(OpBuilder& builder, Location loc, ArrayRef<Value> ivs,
-                   ArrayRef<Value> last_vals) {
-  assert(ivs.size() == last_vals.size());
-  Value cond = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
-                                     ivs.front(), last_vals.front());
-  for (size_t i = 1; i < ivs.size(); ++i) {
-    Value cmp = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
-                                      ivs[i], last_vals[i]);
-    cond = arith::AndIOp::create(builder, loc, cond, cmp);
-  }
-  return cond;
-}
-
-// ---------------------------------------------------------------------------
 // Main pass struct
 // ---------------------------------------------------------------------------
 struct ReductionLoopExposurePass
@@ -782,12 +767,6 @@ struct ReductionLoopExposurePass
     Value start = arith::ConstantIndexOp::create(rewriter, loc, 0);
     Value step = arith::ConstantIndexOp::create(rewriter, loc, 1);
 
-    // Per-dim "last index" constants (dim_size - 1).
-    SmallVector<Value> last_vals;
-    for (int64_t sz : dim_sizes)
-      last_vals.push_back(
-          arith::ConstantIndexOp::create(rewriter, loc, sz - 1));
-
     // -----------------------------------------------------------------------
     // 3. Find the "conditional store" stage.
     // -----------------------------------------------------------------------
@@ -807,8 +786,8 @@ struct ReductionLoopExposurePass
           return failure();
         }
       } else if (stage == conditional_store_stage) {
-        rewriteConditionalStoreStage(rewriter, loc, ctx, stage, dim_sizes,
-                                     start, step, last_vals);
+        // The compute stage writes the final result once, after its reduction
+        // loop nest, so this stage reads and stores it once: no loop, no guard.
       } else if (stage == load_stage) {
         if (failed(rewriteLoadStage(rewriter, loc, ctx, stage, dim_sizes, start,
                                     step, input_dims,
@@ -1291,62 +1270,6 @@ struct ReductionLoopExposurePass
       if (op->use_empty()) rewriter.eraseOp(op);
 
     return success();
-  }
-  // -------------------------------------------------------------------------
-  // Rewrite the conditional-store stage with N nested scf.for loops:
-  //   scf.for %r0 = 0 to D0
-  //     scf.for %r1 = 0 to D1
-  //       ...
-  //         <all original body ops except the data_transfers>
-  //         if (all ivs == last):
-  //           <the data_transfers>
-  // -------------------------------------------------------------------------
-  void rewriteConditionalStoreStage(IRRewriter& rewriter, Location loc,
-                                    MLIRContext* ctx, ktdf::StageOp stage,
-                                    ArrayRef<int64_t> dim_sizes, Value start,
-                                    Value step, ArrayRef<Value> last_vals) {
-    Block* body = stage.getBody();
-
-    // Find the data_transfers that must be conditioned.  A compute stores one
-    // result per accumulator, and each store is a transfer of its own.
-    SmallVector<ktdf::DataTransferOp> transfers;
-    for (Operation& op : *body)
-      if (auto xfer = dyn_cast<ktdf::DataTransferOp>(&op))
-        transfers.push_back(xfer);
-
-    // Capture an iterator to the first original op *before* the loop shell is
-    // prepended.  iplist iterators survive insertions elsewhere in the list, so
-    // this remains valid after buildNestedForLoops runs.
-    auto first_original = body->begin();
-
-    rewriter.setInsertionPointToStart(body);
-    auto nested =
-        buildNestedForLoops(rewriter, loc, ctx, dim_sizes, start, step);
-    Block* inner_body = nested.innermost_loop.getBody();
-    Operation* inner_term = inner_body->getTerminator();
-
-    // Splice [first_original, body->end()) into the innermost loop body before
-    // its yield.
-    inner_body->getOperations().splice(inner_term->getIterator(),
-                                       body->getOperations(), first_original,
-                                       body->end());
-
-    if (transfers.empty()) return;  // no transfer found — nothing to guard
-
-    // Wrap the data_transfers in one scf.if (all ivs == last).  Every one of
-    // them carries a partial until the last iteration, so guarding a subset
-    // would store a partial result.
-    //
-    // The if goes at the last of them: a transfer's address may be computed
-    // between two transfers, and that has to stay in front of the if to still
-    // dominate the transfer that reads it.
-    rewriter.setInsertionPoint(transfers.back());
-    Value is_last = buildAllLast(rewriter, loc, nested.ivs, last_vals);
-    auto if_op = scf::IfOp::create(rewriter, loc, TypeRange{}, is_last,
-                                   /*withElseRegion=*/false);
-    // Move the transfers inside the then-block, keeping their order.
-    Operation* then_term = if_op.getThenRegion().front().getTerminator();
-    for (auto xfer : transfers) xfer->moveBefore(then_term);
   }
 };
 

@@ -59,14 +59,11 @@
 // d3 loop closes with output_only_loop annotation.
 // CHECK:                   } {ktdf.output_only_loop, loop_type = #ktdf.loop_type<reduction_loop>}
 
-// On the last d1 iteration, write acc1 to the output FIFO.
-// CHECK:                   arith.cmpi eq, %[[D1]],
-// CHECK:                   scf.if
-// CHECK:                     ktdf.write_to_fifo
-// CHECK:                   }
-
 // d1 loop closes with reduction_loop annotation.
 // CHECK:                 } {loop_type = #ktdf.loop_type<reduction_loop>}
+
+// After the d1 loop, write the final acc1 to the output FIFO.
+// CHECK:                 ktdf.write_to_fifo
 
 // ---------------------------------------------------------------------------
 // Input IR (as produced by SplitReductionInnerOuterDimPass)
