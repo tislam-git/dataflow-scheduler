@@ -31,6 +31,7 @@
 #include <mlir/Pass/Pass.h>
 #include <mlir/Transforms/RegionUtils.h>
 
+#include "dataflow-scheduler/Analysis/ArchViews/GroupLocalMemory.h"
 #include "dataflow-scheduler/Dialect/KTDF/KTDF.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/DeviceManager.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/Mapping.h"
@@ -48,6 +49,24 @@ using namespace mlir;
 
 namespace scheduler {
 namespace {
+
+/// A constant that goes in a register, and the memory that register is in.
+struct RegisterConstant {
+  arith::ConstantOp constant;
+  Attribute memory_space;
+  /// Whether a mapping asked for the register. One that did has everything that
+  /// reads it moved to the register; one that did not only has its arithmetic
+  /// readers moved, as what else reads it may need the scalar.
+  bool mapped;
+};
+
+/// Whether \p reader takes a float rather than the register: arithmetic does,
+/// a template call does not.
+auto wantsTheValue(Operation* reader) -> bool {
+  Dialect* const dialect = reader->getDialect();
+  return isa_and_nonnull<arith::ArithDialect>(dialect) ||
+         isa_and_nonnull<math::MathDialect>(dialect);
+}
 
 /// Gets the mapped constants the body of \p generic reads, in reading order.
 ///
@@ -74,20 +93,52 @@ auto getMappedConstants(linalg::GenericOp generic)
   return result;
 }
 
+/// Gets the constants the body of \p generic computes with that no mapping has
+/// put in a register, in reading order.
+///
+/// What an operation can take as an immediate is for the device to say and
+/// differs between operations, so none is left as one: every constant the body
+/// does arithmetic on reaches it from a register. Only data is meant -- an
+/// index or a flag is not something a lane holds.
+auto getUnmappedConstants(linalg::GenericOp generic)
+    -> SmallVector<arith::ConstantOp> {
+  SetVector<Operation*> seen;
+  generic.getBody()->walk([&](Operation* op) {
+    if (!wantsTheValue(op)) return;
+    for (const auto operand : op->getOperands()) {
+      auto constant = operand.getDefiningOp<arith::ConstantOp>();
+      if (!constant) continue;
+      const auto type = constant.getType();
+      if (!isa<FloatType>(type) &&
+          !(isa<IntegerType>(type) && type.getIntOrFloatBitWidth() > 1)) {
+        continue;
+      }
+      if (ktdf_arch::getProperty<ktdf_arch::MapsToAttr>(constant)) continue;
+      seen.insert(constant);
+    }
+  });
+
+  SmallVector<arith::ConstantOp> result;
+  for (auto* op : seen) result.push_back(cast<arith::ConstantOp>(op));
+  return result;
+}
+
 /// Turns \p constant into a register in front of \p generic.
 ///
 /// A template reads a whole vector out of a register, so the register is filled
 /// with the value repeated across its lanes, as many as \p compute has. Returns
 /// it, for the body to read instead of the constant.
-auto materializeRegister(arith::ConstantOp constant, linalg::GenericOp generic,
+auto materializeRegister(const RegisterConstant& register_constant,
+                         linalg::GenericOp generic,
                          ktdf_arch::ExecutionUnitOp compute,
                          RewriterBase& rewriter) -> Value {
-  const auto maps_to = ktdf_arch::getProperty<ktdf_arch::MapsToAttr>(constant);
+  auto constant = register_constant.constant;
   const auto element = constant.getType();
   const auto lanes = getVectorLanes(element, compute);
 
   const auto register_type =
-      MemRefType::get({lanes}, element, MemRefLayoutAttrInterface{}, maps_to);
+      MemRefType::get({lanes}, element, MemRefLayoutAttrInterface{},
+                      register_constant.memory_space);
 
   rewriter.setInsertionPoint(generic);
   auto reg =
@@ -232,14 +283,6 @@ auto hoistAllocation(Operation* alloc, linalg::GenericOp generic,
   return success();
 }
 
-/// Whether \p reader takes a float rather than the register: arithmetic does,
-/// a template call does not.
-auto wantsTheValue(Operation* reader) -> bool {
-  Dialect* const dialect = reader->getDialect();
-  return isa_and_nonnull<arith::ArithDialect>(dialect) ||
-         isa_and_nonnull<math::MathDialect>(dialect);
-}
-
 /// Reads the first lane of \p reg in front of \p reader. The fill put the same
 /// value in every lane, so any lane would do.
 auto loadFirstLane(Value reg, Operation* reader, RewriterBase& rewriter)
@@ -253,11 +296,13 @@ auto loadFirstLane(Value reg, Operation* reader, RewriterBase& rewriter)
 
 /// Makes the registers \p generic uses real in front of its body.
 auto materializeRegisters(linalg::GenericOp generic,
-                          ktdf_arch::Mapping& mapping, RewriterBase& rewriter)
-    -> LogicalResult {
-  const auto constants = getMappedConstants(generic);
+                          ktdf_arch::Mapping& mapping,
+                          scheduler::arch_view::GroupLocalMemory& local_memory,
+                          RewriterBase& rewriter) -> LogicalResult {
+  const auto mapped = getMappedConstants(generic);
+  const auto unmapped = getUnmappedConstants(generic);
   const auto allocations = getBodyAllocations(generic);
-  if (constants.empty() && allocations.empty()) {
+  if (mapped.empty() && unmapped.empty() && allocations.empty()) {
     // Nothing to size, so nothing to say about where this one computes.
     return success();
   }
@@ -270,13 +315,33 @@ auto materializeRegisters(linalg::GenericOp generic,
     return generic.emitError("no compute resource is mapped to size registers");
   }
 
-  for (auto constant : constants) {
+  SmallVector<RegisterConstant> constants;
+  for (auto constant : mapped) {
+    constants.push_back(
+        {constant, ktdf_arch::getProperty<ktdf_arch::MapsToAttr>(constant),
+         /*mapped=*/true});
+  }
+  // One no mapping names a memory for goes in the one that sits next to the
+  // compute. Without one, or a type the compute has no lanes for, it stays as
+  // it is.
+  if (const auto memory_space =
+          local_memory.getLocalMemoryKind(compute.getKind())) {
+    const auto simd = compute.getFeature<ktdf_arch::feature::SIMD>();
+    for (auto constant : unmapped) {
+      if (simd.getLanes(constant.getType()) <= 0) continue;
+      constants.push_back({constant, memory_space, /*mapped=*/false});
+    }
+  }
+
+  for (const auto& register_constant : constants) {
+    auto constant = register_constant.constant;
     // Only one still inside has to move. Moving one that is already out could
     // put it after something else that reads it.
     if (generic->isProperAncestor(constant)) {
       rewriter.moveOpBefore(constant, generic);
     }
-    const auto reg = materializeRegister(constant, generic, compute, rewriter);
+    const auto reg =
+        materializeRegister(register_constant, generic, compute, rewriter);
     if (!reg) return failure();
 
     // Whatever read the constant reads the register now, where it stands: the
@@ -288,10 +353,13 @@ auto materializeRegisters(linalg::GenericOp generic,
         takes_the_value.push_back(&use);
       }
     }
-    rewriter.replaceUsesWithIf(constant.getResult(), reg, [&](OpOperand& use) {
-      return generic->isProperAncestor(use.getOwner()) &&
-             !wantsTheValue(use.getOwner());
-    });
+    if (register_constant.mapped) {
+      rewriter.replaceUsesWithIf(
+          constant.getResult(), reg, [&](OpOperand& use) {
+            return generic->isProperAncestor(use.getOwner()) &&
+                   !wantsTheValue(use.getOwner());
+          });
+    }
     for (OpOperand* use : takes_the_value) {
       use->set(loadFirstLane(reg, use->getOwner(), rewriter));
     }
@@ -329,9 +397,14 @@ struct MaterializeRegistersPass
       return;
     }
 
+    auto& local_memory =
+        default_device.getRef()
+            .getOrCreateView<scheduler::arch_view::GroupLocalMemory>();
+
     IRRewriter rewriter(&getContext());
     const auto result = getOperation()->walk([&](linalg::GenericOp generic) {
-      if (failed(materializeRegisters(generic, mapping, rewriter))) {
+      if (failed(materializeRegisters(generic, mapping, local_memory,
+                                      rewriter))) {
         return WalkResult::interrupt();
       }
       return WalkResult::skip();
