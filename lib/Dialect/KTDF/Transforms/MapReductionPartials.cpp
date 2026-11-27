@@ -84,6 +84,7 @@
 #include <mlir/Dialect/Linalg/IR/LinalgInterfaces.h>
 
 #include <memory>
+#include <utility>
 
 #include "dataflow-scheduler/Analysis/ArchViews/GroupLocalMemory.h"
 #include "dataflow-scheduler/Dialect/KTDF/KTDF.h"
@@ -302,12 +303,95 @@ static FailureOr<SmallVector<int64_t>> getLaneTileShape(
 }
 
 // ---------------------------------------------------------------------------
+// A register already filled with a constant, so that accumulators seeded with
+// the same constant share it instead of each taking a register of its own.
+// ---------------------------------------------------------------------------
+struct InitRegisterKey {
+  Attribute value_attr;
+  Type elem_type;
+  Attribute memory_space;
+  int64_t lanes;
+  // A register can only be reinterpreted as another shape of the same size.
+  int64_t num_elements;
+
+  bool operator==(const InitRegisterKey& other) const {
+    return value_attr == other.value_attr && elem_type == other.elem_type &&
+           memory_space == other.memory_space && lanes == other.lanes &&
+           num_elements == other.num_elements;
+  }
+};
+
+using InitRegisterCache = SmallVector<std::pair<InitRegisterKey, Value>>;
+
+// ---------------------------------------------------------------------------
+// Retrieve an existing init register holding `init_val` or create and fill a
+// new one. If the existing register's shape differs from `target_type`,
+// reinterpret it via memref.reinterpret_cast.
+// ---------------------------------------------------------------------------
+static Value getOrCreateInitRegister(OpBuilder& builder, Location loc,
+                                     Value init_val, MemRefType target_type,
+                                     int64_t lanes, InitRegisterCache& cache) {
+  Attribute const_attr;
+  if (auto cst = init_val.getDefiningOp<arith::ConstantOp>()) {
+    const_attr = cst.getValue();
+  }
+
+  Type elem_type = target_type.getElementType();
+  Attribute mem_space = target_type.getMemorySpace();
+
+  const int64_t num_elements = target_type.getNumElements();
+
+  if (const_attr && lanes > 0) {
+    InitRegisterKey key{const_attr, elem_type, mem_space, lanes, num_elements};
+    for (const auto& [k, existing_init] : cache) {
+      if (k == key) {
+        if (existing_init.getType() == target_type) {
+          return existing_init;
+        }
+        ArrayRef<int64_t> target_shape = target_type.getShape();
+        const int64_t rank = target_type.getRank();
+        SmallVector<int64_t> strides(rank, 1);
+        for (int64_t d = rank - 2; d >= 0; --d) {
+          strides[d] = strides[d + 1] * target_shape[d + 1];
+        }
+        auto strided_layout =
+            StridedLayoutAttr::get(builder.getContext(), /*offset=*/0, strides);
+        auto reinterpreted_type =
+            MemRefType::get(target_shape, elem_type, strided_layout, mem_space);
+        SmallVector<OpFoldResult> mixed_sizes, mixed_strides;
+        for (int64_t s : target_shape)
+          mixed_sizes.push_back(builder.getIndexAttr(s));
+        for (int64_t st : strides)
+          mixed_strides.push_back(builder.getIndexAttr(st));
+        auto rc = memref::ReinterpretCastOp::create(
+            builder, loc, reinterpreted_type, existing_init,
+            builder.getIndexAttr(0), mixed_sizes, mixed_strides);
+        return rc.getResult();
+      }
+    }
+  }
+
+  auto init = memref::AllocOp::create(builder, loc, target_type);
+  linalg::FillOp::create(builder, loc, ValueRange{init_val},
+                         ValueRange{init.getResult()});
+  if (const_attr && lanes > 0) {
+    InitRegisterKey key{const_attr, elem_type, mem_space, lanes, num_elements};
+    cache.push_back({key, init.getResult()});
+  }
+  return init.getResult();
+}
+
+// ---------------------------------------------------------------------------
 // Give the accumulator `alloc_val` the value `init_val`.
 //
 // The value goes to a buffer of its own and the accumulator is copied from
 // it; the accumulator is never filled directly.  A buffer written once and
 // never read back is invariant, so what hoists such a write can lift it to
 // where a register is initialised instead -- which carries the whole value.
+//
+// The buffer is shared by every accumulator of the same pass run that is
+// seeded with the same constant and has the same number of elements; one of
+// another shape reads it through a memref.reinterpret_cast.
 //
 // That buffer stays live for as long as the accumulator does, so it is only
 // ever one register (`lanes` elements) wide.  When the device declares no lanes
@@ -328,7 +412,8 @@ static FailureOr<SmallVector<int64_t>> getLaneTileShape(
 // ---------------------------------------------------------------------------
 static LogicalResult materializeInitialValue(OpBuilder& builder, Location loc,
                                              Value init_val, Value alloc_val,
-                                             int64_t lanes) {
+                                             int64_t lanes,
+                                             InitRegisterCache& cache) {
   auto alloc_type = cast<MemRefType>(alloc_val.getType());
   if (!alloc_type.hasStaticShape())
     return emitError(loc,
@@ -338,7 +423,15 @@ static LogicalResult materializeInitialValue(OpBuilder& builder, Location loc,
 
   // ── Copy: the accumulator fits in one register ────────────────────────────
   if (lanes <= 0 || elements <= lanes) {
-    fillThroughIdentityBuffer(builder, loc, init_val, alloc_val);
+    // The accumulator may be a subview, whose strided layout an alloc can't
+    // take; the init register is its shape without the layout.
+    auto identity_type =
+        MemRefType::get(alloc_type.getShape(), alloc_type.getElementType(),
+                        MemRefLayoutAttrInterface{},
+                        alloc_type.getMemorySpace());
+    Value init = getOrCreateInitRegister(builder, loc, init_val, identity_type,
+                                         lanes, cache);
+    memref::CopyOp::create(builder, loc, init, alloc_val);
     return success();
   }
 
@@ -353,9 +446,8 @@ static LogicalResult materializeInitialValue(OpBuilder& builder, Location loc,
   auto init_type =
       MemRefType::get(*tile, alloc_type.getElementType(),
                       MemRefLayoutAttrInterface{}, alloc_type.getMemorySpace());
-  auto init = memref::AllocOp::create(builder, loc, init_type);
-  linalg::FillOp::create(builder, loc, ValueRange{init_val},
-                         ValueRange{init.getResult()});
+  Value init = getOrCreateInitRegister(builder, loc, init_val, init_type,
+                                       lanes, cache);
 
   // KTDFToKTDFLoweringPass replaces the alloc with a view that carries no
   // memory space, and memref.subview requires its source and result to agree
@@ -383,8 +475,7 @@ static LogicalResult materializeInitialValue(OpBuilder& builder, Location loc,
     }
     auto subview =
         memref::SubViewOp::create(builder, loc, plain, offsets, *tile, strides);
-    memref::CopyOp::create(builder, loc, init.getResult(),
-                           subview.getResult());
+    memref::CopyOp::create(builder, loc, init, subview.getResult());
   }
   return success();
 }
@@ -420,7 +511,8 @@ static LogicalResult materializeInitialValue(OpBuilder& builder, Location loc,
 static LogicalResult lowerIterArgInitializer(
     Value init_val, Value alloc_val, linalg::GenericOp generic_op,
     OpBuilder& builder,
-    const mlir::ktdf_arch::ResourceKinds& resource_kinds) {
+    const mlir::ktdf_arch::ResourceKinds& resource_kinds,
+    InitRegisterCache& cache) {
   Operation* defining_op = init_val.getDefiningOp();
   assert(defining_op &&
          "lowerIterArgInitializer: init_val must be an op result");
@@ -440,7 +532,7 @@ static LogicalResult lowerIterArgInitializer(
         arith::ConstantOp::create(builder, loc, neutral.value());
 
     if (failed(materializeInitialValue(builder, loc, neutral_val, alloc_val,
-                                       lanes)))
+                                       lanes, cache)))
       return failure();
 
     if (empty_op->use_empty()) empty_op->erase();
@@ -459,7 +551,7 @@ static LogicalResult lowerIterArgInitializer(
     Location loc = const_op.getLoc();
     Value splat_val = arith::ConstantOp::create(builder, loc, scalar);
     if (failed(materializeInitialValue(builder, loc, splat_val, alloc_val,
-                                       lanes)))
+                                       lanes, cache)))
       return failure();
 
     // Constants are uniqued, so another op may still read this one.
@@ -487,7 +579,7 @@ static LogicalResult lowerIterArgInitializer(
       then_yield->setOperands({});
       OpBuilder then_builder(then_yield);
       if (failed(lowerIterArgInitializer(then_init, alloc_val, generic_op,
-                                         then_builder, resource_kinds)))
+                                         then_builder, resource_kinds, cache)))
         return failure();
     }
 
@@ -498,7 +590,7 @@ static LogicalResult lowerIterArgInitializer(
       else_yield->setOperands({});
       OpBuilder else_builder(else_yield);
       if (failed(lowerIterArgInitializer(else_init, alloc_val, generic_op,
-                                         else_builder, resource_kinds)))
+                                         else_builder, resource_kinds, cache)))
         return failure();
     }
 
@@ -776,6 +868,7 @@ static LogicalResult rewriteOutputOnlyGeneric(
   // --------------------------------------------------------------------------
   // Step 5: Initialise allocs from their outermost seeds (walk the BA chain).
   // --------------------------------------------------------------------------
+  InitRegisterCache init_cache;
   for (auto& slot : out_slots) {
     // Walk up through scf.for iter_arg chain to the non-BA seed.
     Value cursor = slot.source_val;
@@ -794,7 +887,8 @@ static LogicalResult rewriteOutputOnlyGeneric(
                    : builder)
             : builder);
     if (failed(lowerIterArgInitializer(seed, slot.alloc, generic_op,
-                                       init_builder, resource_kinds)))
+                                       init_builder, resource_kinds,
+                                       init_cache)))
       return failure();
   }
 
@@ -1042,6 +1136,7 @@ static LogicalResult rewriteGeneric(
 
   // Step 4b: lower each initializer — emit linalg.fill (and/or memref.copy) in
   // the right place and clean up tensor ops.
+  InitRegisterCache init_cache;
   for (unsigned r = 0; r < accumulators; ++r) {
     OpBuilder init_builder =
         (outermost_inits[r].getDefiningOp() &&
@@ -1050,7 +1145,7 @@ static LogicalResult rewriteGeneric(
             : (outermost_for ? OpBuilder(outermost_for) : OpBuilder(generic_op));
     if (failed(lowerIterArgInitializer(outermost_inits[r], allocs[r],
                                        generic_op, init_builder,
-                                       resource_kinds)))
+                                       resource_kinds, init_cache)))
       return failure();
   }
 
@@ -1333,10 +1428,10 @@ static Operation* findLastAccumulatorInit(Value acc, Block* block) {
 // set when `acc` is a copy of the fifo data rather than an outer-dim
 // accumulator.
 // ---------------------------------------------------------------------------
-static LogicalResult lowerSimdInit(Value init, Value acc,
-                                   memref::SubViewOp lane_like,
-                                   linalg::GenericOp combiner,
-                                   bool acc_from_fifo) {
+static LogicalResult lowerSimdInit(
+    Value init, Value acc, memref::SubViewOp lane_like,
+    linalg::GenericOp combiner, bool acc_from_fifo,
+    const mlir::ktdf_arch::ResourceKinds& resource_kinds) {
   if (auto empty_op = init.getDefiningOp<tensor::EmptyOp>()) {
     if (empty_op->use_empty()) empty_op->erase();
     return success();
@@ -1392,7 +1487,9 @@ static LogicalResult lowerSimdInit(Value init, Value acc,
         "of the outer-dim reduction");
   }
   if_op->moveAfter(lane);
-  return lowerIterArgInitializer(init, lane.getResult(), combiner);
+  InitRegisterCache cache;
+  return lowerIterArgInitializer(init, lane.getResult(), combiner, builder,
+                                 resource_kinds, cache);
 }
 
 // ---------------------------------------------------------------------------
@@ -1473,7 +1570,8 @@ static void widenFifoUses(Value fifo_slot, ArrayRef<int64_t> new_shape,
 // ---------------------------------------------------------------------------
 static LogicalResult rewriteSimdGeneric(
     linalg::GenericOp generic_op,
-    scheduler::arch_view::GroupLocalMemory& group_local_mem) {
+    scheduler::arch_view::GroupLocalMemory& group_local_mem,
+    const mlir::ktdf_arch::ResourceKinds& resource_kinds) {
   auto stage = generic_op->getParentOfType<ktdf::StageOp>();
   assert(stage && "expected enclosing ktdf.stage");
 
@@ -1647,7 +1745,8 @@ static LogicalResult rewriteSimdGeneric(
   for (auto [r, init] : llvm::enumerate(orig_out_inits)) {
     if (failed(lowerSimdInit(init, effective[r],
                              subviews[r].getDefiningOp<memref::SubViewOp>(),
-                             buffer_generic, acc_from_fifo)))
+                             buffer_generic, acc_from_fifo,
+                             resource_kinds)))
       return failure();
   }
 
@@ -1801,7 +1900,8 @@ struct MapReductionPartialsPass
       }
 
       // Transform SIMD generic into memref-typed generic.
-      if (failed(rewriteSimdGeneric(generic_op, group_local_mem))) {
+      if (failed(rewriteSimdGeneric(generic_op, group_local_mem,
+                                    resource_kinds))) {
         signalPassFailure();
         return;
       }
