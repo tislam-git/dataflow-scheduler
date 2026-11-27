@@ -47,19 +47,26 @@
 // CHECK:           memref.subview
 // CHECK:           memref.copy
 
+// Dedicated carry register for the FIFO outs slot (output 0 of the generic).
+// CHECK:           %[[CARRY:[^ ]*]] = memref.alloc() : memref<1x1x64xf16, "SFU_REG">
+
 // The d1 reduction loop is now a plain scf.for (no iter_args).
 // CHECK:           scf.for %[[D1:[^ ]*]] = {{.*}} to {{.*}} step {{.*}} {
 
-// FIFO read produces a memref (not a tensor).
-// CHECK:             = ktdf.read_from_fifo {{.*}} -> memref<
+// FIFO read produces a memref (not a tensor) and is copied into the carry
+// register once, before the k-loop.
+// CHECK:             %[[READ:[^ ]*]] = ktdf.read_from_fifo {{.*}} -> memref<
+// CHECK:             memref.copy %[[READ]], %[[CARRY]]
 
 // The output-only d3 loop is also plain (no iter_args).
 // CHECK:             scf.for %[[D3:[^ ]*]] = {{.*}} to {{.*}} step {{.*}} {
 
-// Subviews of LRF buffers are passed as outs to the generic.
+// Subviews of LRF buffers are passed as outs to the generic; the FIFO slot
+// uses the carry register, not the raw FIFO read.
 // CHECK:               memref.subview
 // CHECK:               linalg.generic
 // CHECK-SAME:              iterator_types = ["parallel", "reduction", "parallel", "reduction"]
+// CHECK-SAME:              outs(%[[CARRY]],
 
 // d3 loop closes with the output_only_loop attribute.
 // CHECK:             } {ktdf.output_only_loop, loop_type = #ktdf.loop_type<reduction_loop>}
