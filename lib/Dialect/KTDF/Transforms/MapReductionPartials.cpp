@@ -788,6 +788,23 @@ static LogicalResult rewriteOutputOnlyGeneric(
   OpBuilder read_builder(orig_read);
   Value new_fifo_read = ktdf::convertFromTensorToMemref(read_builder, orig_read);
 
+  // The FIFO outs slot also gets a dedicated carry register. The FIFO slice is
+  // copied into it once, before the k-loop (i.e. only the first k iteration
+  // consumes the FIFO value); every k iteration then reads the register and
+  // yields its result back into it, so later iterations see the cascaded
+  // value of the previous one rather than the original FIFO slice.
+  auto fifo_memref_type = cast<MemRefType>(new_fifo_read.getType());
+  OpBuilder alloc_builder(stage.getBody(), stage.getBody()->begin());
+  Value fifo_carry =
+      memref::AllocOp::create(
+          alloc_builder, loc,
+          MemRefType::get(fifo_memref_type.getShape(),
+                          fifo_memref_type.getElementType(),
+                          MemRefLayoutAttrInterface{}, mem_space))
+          .getResult();
+  read_builder.setInsertionPointAfterValue(new_fifo_read);
+  memref::CopyOp::create(read_builder, loc, new_fifo_read, fifo_carry);
+
   // --------------------------------------------------------------------------
   // Step 3: For each non-FIFO outs slot, detect spanning vs non-spanning.
   //
@@ -899,7 +916,7 @@ static LogicalResult rewriteOutputOnlyGeneric(
   // --------------------------------------------------------------------------
   builder.setInsertionPoint(generic_op);
   SmallVector<Value> new_outs(num_outs);
-  new_outs[*fifo_idx] = new_fifo_read;
+  new_outs[*fifo_idx] = fifo_carry;
   for (auto& slot : out_slots) {
     if (slot.is_spanning) {
       auto ext = slot.ext_op;
@@ -987,7 +1004,7 @@ static LogicalResult rewriteOutputOnlyGeneric(
         ins.erase();
       }
     }
-    fifo_result.replaceAllUsesWith(new_fifo_read);
+    fifo_result.replaceAllUsesWith(fifo_carry);
   }
 
   // Spanning: patch write_to_fifo and clear remaining uses.
@@ -1047,9 +1064,9 @@ static LogicalResult rewriteOutputOnlyGeneric(
       }
     }
     // If not matching a non-FIFO out_slot (e.g. the FIFO data iter_arg created by
-    // tileLinalgOp), use new_fifo_read as the replacement value.
+    // tileLinalgOp), use the FIFO carry register as the replacement value.
     if (!alloc_val)
-      alloc_val = new_fifo_read;
+      alloc_val = fifo_carry;
 
     all_out_only_bas.push_back(ba);
     all_out_only_allocs.push_back(alloc_val);
