@@ -36,6 +36,7 @@
 #include "dataflow-scheduler/Dialect/VectorChain/VectorChain.h"
 #include "ktir/Dialect/SpyreOp/SpyreOp.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -50,6 +51,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/IntegerSet.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Support/LogicalResult.h"
 
 #define DEBUG_TYPE "ktdflowering-to-dfir"
@@ -374,6 +376,8 @@ struct LowerLinalgGenericPattern
       return mlir::failure();
     }
 
+    rewriteLoopSelectsToIf(generic_op, rewriter);
+
     // Turn away a body op that will not lower before anything is rewritten.
     // Failing part-way leaves the replaced block arguments behind, and the
     // body ops still using them no longer type-check, so the verifier reports
@@ -590,17 +594,22 @@ struct LowerLinalgGenericPattern
               });
     };
 
-    // An scf.if is lowered after every other op. This pattern can fail
-    // part-way and be tried again (see the note on the input block arguments
-    // above), and the driver does not undo what a failed try did. Lowering an
-    // scf.if emits stores into the output buffers, so one lowered on a try that
-    // then fails would emit them again on the next try, and the output would be
-    // stored to more than once. They are collected first, as lowering the other
-    // ops erases some of the ops in the list.
+    // An scf.if that sets outputs is lowered after every other op. This pattern
+    // can fail part-way and be tried again (see the note on the input block
+    // arguments above), and the driver does not undo what a failed try did.
+    // Lowering such an scf.if emits stores into the output buffers, so one
+    // lowered on a try that then fails would emit them again on the next try,
+    // and the output would be stored to more than once. They are collected
+    // first, as lowering the other ops erases some of the ops in the list.
+    //
+    // An scf.if with no results is lowered where it is, in order with the ops
+    // around it: what it stores is read by the ops after it. It is erased once
+    // lowered, so a second try does not find it.
     llvm::SmallVector<mlir::Operation*> if_ops;
     rewriter.setInsertionPoint(generic_op);
     for (mlir::Operation* op : ops_to_lower) {
-      if (mlir::isa<mlir::scf::IfOp>(op)) {
+      auto if_op = mlir::dyn_cast<mlir::scf::IfOp>(op);
+      if (if_op && if_op.getNumResults() != 0) {
         if_ops.push_back(op);
         continue;
       }
@@ -800,6 +809,10 @@ struct LowerLinalgGenericPattern
       new_outputs.push_back(output);
     }
 
+    // An scf.if with no results is lowered before any that set outputs, so it
+    // reads the accumulators as they were loaded.
+    if (if_op.getNumResults() == 0) return mlir::success();
+
     const unsigned num_inputs = generic_op.getNumDpsInputs();
     mlir::WalkResult reads_claimed = if_op->walk([&](mlir::Operation* op) {
       for (mlir::Value operand : op->getOperands()) {
@@ -954,7 +967,91 @@ struct LowerLinalgGenericPattern
     if (llvm::hasSingleElement(else_block)) rewriter.eraseBlock(&else_block);
 
     for (const unsigned r : result_output) written[r] = true;
+
+    // What a result-less scf.if held has been moved out, so nothing is left of
+    // it to lower. One that sets outputs stays: its results are what the
+    // linalg.yield reads, and it goes with the generic.
+    if (if_op.getNumResults() == 0) rewriter.eraseOp(if_op);
     return mlir::success();
+  }
+
+  /// Whether \p value is computed from the induction variable of a loop that
+  /// the generic is inside of.
+  static bool dependsOnLoopVariable(mlir::Value value,
+                                    mlir::Operation* generic_op) {
+    llvm::SmallVector<mlir::Value> work{value};
+    llvm::DenseSet<mlir::Value> seen;
+    while (!work.empty()) {
+      const mlir::Value v = work.pop_back_val();
+      if (!seen.insert(v).second) continue;
+      if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+        mlir::Operation* owner = arg.getOwner()->getParentOp();
+        if (!owner || generic_op->isAncestor(owner)) continue;
+        auto loop = mlir::dyn_cast<mlir::LoopLikeOpInterface>(owner);
+        if (!loop) continue;
+        const auto ivs = loop.getLoopInductionVars();
+        if (ivs && llvm::is_contained(*ivs, v)) return true;
+        continue;
+      }
+      mlir::Operation* def = v.getDefiningOp();
+      // A value the body makes is not one the generic is inside of.
+      if (generic_op->isAncestor(def)) continue;
+      work.append(def->operand_begin(), def->operand_end());
+    }
+    return false;
+  }
+
+  /// Rewrites an arith.select whose condition is computed from a loop's
+  /// induction variable, and whose result is stored to a register, as an
+  /// scf.if that stores the picked value:
+  ///
+  ///   %p = arith.select %first, %a, %b          scf.if %first {
+  ///   memref.store %p, %reg[%c0]        ==>       memref.store %a, %reg[%c0]
+  ///                                             } else {
+  ///                                               memref.store %b, %reg[%c0]
+  ///                                             }
+  ///
+  /// The hardware cannot compare a loop variable, so the select's condition
+  /// cannot be a vector it is made into. It is a branch on the scalar instead,
+  /// as the scf.if the canonicalizer leaves in the body is. The store is where
+  /// the scf.if goes: the register holds other values before it, so one placed
+  /// at the select would overwrite them.
+  ///
+  /// A select whose result goes anywhere else (a yield, say) is left to
+  /// lowerSelectOp.
+  static void rewriteLoopSelectsToIf(mlir::linalg::GenericOp generic_op,
+                                     mlir::PatternRewriter& rewriter) {
+    llvm::SmallVector<mlir::arith::SelectOp> selects;
+    for (mlir::Operation& op :
+         generic_op.getRegion().front().without_terminator()) {
+      if (auto select = mlir::dyn_cast<mlir::arith::SelectOp>(op)) {
+        selects.push_back(select);
+      }
+    }
+
+    for (mlir::arith::SelectOp select : selects) {
+      if (!select.getCondition().getType().isInteger(1)) continue;
+      if (!select->hasOneUse()) continue;
+      auto store = mlir::dyn_cast<mlir::memref::StoreOp>(*select->user_begin());
+      if (!store || store.getValueToStore() != select.getResult()) continue;
+      if (!dependsOnLoopVariable(select.getCondition(), generic_op)) continue;
+
+      mlir::OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(store);
+      auto if_op = mlir::scf::IfOp::create(rewriter, select.getLoc(),
+                                           /*resultTypes=*/mlir::TypeRange{},
+                                           select.getCondition(),
+                                           /*withElseRegion=*/true);
+      auto store_in = [&](mlir::Block* block, mlir::Value value) {
+        rewriter.setInsertionPoint(block->getTerminator());
+        mlir::memref::StoreOp::create(rewriter, store.getLoc(), value,
+                                      store.getMemRef(), store.getIndices());
+      };
+      store_in(if_op.thenBlock(), select.getTrueValue());
+      store_in(if_op.elseBlock(), select.getFalseValue());
+      rewriter.eraseOp(store);
+      rewriter.eraseOp(select);
+    }
   }
 
   /// Holds the maps that address a register: the whole of it, in lane order.
