@@ -22,6 +22,7 @@
 
 #include "dataflow-scheduler/Conversion/backend/ScheduleIRToDFIR/KTDFLowToDFIR/LinalgLowering.h"
 
+#include <functional>
 #include <llvm/ADT/APInt.h>
 #include <mlir/IR/Attributes.h>
 #include <mlir/IR/BuiltinTypeInterfaces.h>
@@ -34,6 +35,7 @@
 #include "dataflow-scheduler/Dialect/KTDF/KTDF.h"
 #include "dataflow-scheduler/Dialect/VectorChain/VectorChain.h"
 #include "ktir/Dialect/SpyreOp/SpyreOp.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -43,6 +45,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/IntegerSet.h"
@@ -388,12 +391,19 @@ struct LowerLinalgGenericPattern
     // replaced. A general fix is to build the lowered body on a clone of the
     // generic and swap it in only once every op has lowered, so a failure
     // leaves the original IR untouched and this scan is no longer needed.
+    llvm::SmallVector<bool> claimed_outputs(accumulators, false);
     for (mlir::Operation& op : body.without_terminator()) {
       auto maxnum_op = mlir::dyn_cast<mlir::arith::MaxNumFOp>(op);
       mlir::Value abs_lhs, abs_rhs;
       if (maxnum_op && !matchAbsMaxOperands(maxnum_op, abs_lhs, abs_rhs)) {
         return maxnum_op.emitError(
             "maxnumf outside the abs-max shape is not lowered");
+      }
+      if (auto if_op = mlir::dyn_cast<mlir::scf::IfOp>(op)) {
+        if (mlir::failed(checkIfLowerable(if_op, generic_op, yield_op,
+                                          claimed_outputs))) {
+          return mlir::failure();
+        }
       }
     }
 
@@ -488,10 +498,14 @@ struct LowerLinalgGenericPattern
     for (mlir::Operation& op : body.without_terminator())
       ops_to_lower.push_back(&op);
 
-    rewriter.setInsertionPoint(generic_op);
-    for (mlir::Operation* op : ops_to_lower) {
-      mlir::LogicalResult result =
-          mlir::TypeSwitch<mlir::Operation*, mlir::LogicalResult>(op)
+    // Outputs an scf.if has already stored inside its branches.
+    llvm::SmallVector<bool> written(accumulators, false);
+
+    // Lowers one body op. It is a std::function so that lowerIfInBody can call
+    // it on the ops of a branch.
+    std::function<mlir::LogicalResult(mlir::Operation*)> lower_op;
+    lower_op = [&](mlir::Operation* op) -> mlir::LogicalResult {
+      return mlir::TypeSwitch<mlir::Operation*, mlir::LogicalResult>(op)
               .Case<mlir::arith::MulFOp>([&](mlir::arith::MulFOp op) {
                 return lowerMulFOp(op, rewriter, identity_map);
               })
@@ -566,16 +580,42 @@ struct LowerLinalgGenericPattern
                 return op->emitError(
                     "unsupported standalone math.absf in linalg.generic body");
               })
+              .Case<mlir::scf::IfOp>([&](mlir::scf::IfOp op) {
+                return lowerIfInBody(op, generic_op, yield_op, dest_buffers,
+                                     written, lower_op, rewriter);
+              })
               .Default([](mlir::Operation* unknown_op) {
                 return unknown_op->emitError(
                     "unsupported operation type in linalg.generic body");
               });
-      if (mlir::failed(result)) return mlir::failure();
+    };
+
+    // An scf.if is lowered after every other op. This pattern can fail
+    // part-way and be tried again (see the note on the input block arguments
+    // above), and the driver does not undo what a failed try did. Lowering an
+    // scf.if emits stores into the output buffers, so one lowered on a try that
+    // then fails would emit them again on the next try, and the output would be
+    // stored to more than once. They are collected first, as lowering the other
+    // ops erases some of the ops in the list.
+    llvm::SmallVector<mlir::Operation*> if_ops;
+    rewriter.setInsertionPoint(generic_op);
+    for (mlir::Operation* op : ops_to_lower) {
+      if (mlir::isa<mlir::scf::IfOp>(op)) {
+        if_ops.push_back(op);
+        continue;
+      }
+      rewriter.setInsertionPoint(generic_op);
+      if (mlir::failed(lower_op(op))) return mlir::failure();
+    }
+    for (mlir::Operation* op : if_ops) {
+      rewriter.setInsertionPoint(generic_op);
+      if (mlir::failed(lower_op(op))) return mlir::failure();
     }
 
-    // Write each accumulated vector back to the buffer it came from.
+    // Write each accumulated vector back to the buffer it came from. An output
+    // an scf.if produced was already stored inside the branch that sets it.
     for (unsigned r = 0; r < accumulators; ++r) {
-      if (!dest_buffers[r]) continue;
+      if (!dest_buffers[r] || written[r]) continue;
       scheduler::emitVectorStore(rewriter, loc, yield_op.getOperand(r),
                                  dest_buffers[r]);
     }
@@ -703,6 +743,217 @@ struct LowerLinalgGenericPattern
         /*dbgName=*/nullptr, access->map, op.getIndices(), access->set,
         access->order, /*multicast_info=*/nullptr);
     rewriter.replaceOp(op, load.getResult());
+    return mlir::success();
+  }
+
+  /// Turns away an scf.if in a generic body that lowerIfInBody cannot lower,
+  /// before anything has been rewritten (see the note on the scan in
+  /// lowerMemRefGenericOp).
+  ///
+  /// What lowers is an scf.if that sets outputs of the generic: each result
+  /// feeds one output of the linalg.yield and nothing else, and the condition
+  /// holds for every lane alike, as it does when it is computed outside the
+  /// generic (the test of a loop index, say). Anything else would have to
+  /// leave a vector behind for the body to read, and there is no register set
+  /// aside for that.
+  ///
+  /// \p claimed_outputs marks the outputs an earlier scf.if already sets. A
+  /// branch reads an accumulator's buffer again, so a later scf.if that reads
+  /// one of those would read what the first had stored instead of the value the
+  /// generic started with.
+  static mlir::LogicalResult checkIfLowerable(
+      mlir::scf::IfOp if_op, mlir::linalg::GenericOp generic_op,
+      mlir::linalg::YieldOp yield_op,
+      llvm::SmallVectorImpl<bool>& claimed_outputs) {
+    if (generic_op.getRegion().isAncestor(
+            if_op.getCondition().getParentRegion())) {
+      return if_op.emitError(
+          "scf.if in a linalg.generic body is lowered only when its condition "
+          "is computed outside the generic; this one is computed in the body");
+    }
+
+    bool nested = false;
+    if_op->walk([&](mlir::scf::IfOp inner) {
+      if (inner != if_op) nested = true;
+    });
+    if (nested) {
+      return if_op.emitError(
+          "an scf.if nested in another scf.if in a linalg.generic body is not "
+          "lowered");
+    }
+
+    llvm::SmallVector<unsigned> new_outputs;
+    for (mlir::OpResult result : if_op.getResults()) {
+      if (llvm::isa<mlir::ShapedType>(result.getType()) ||
+          !result.hasOneUse() ||
+          result.getUses().begin()->getOwner() != yield_op) {
+        return if_op.emitError(
+            "an scf.if result in a linalg.generic body is lowered only when "
+            "it is yielded as an output and used nowhere else");
+      }
+      const unsigned output = result.getUses().begin()->getOperandNumber();
+      if (isFifoFed(generic_op.getDpsInitOperand(output)->get())) {
+        return if_op.emitError(
+            "an scf.if result in a linalg.generic body cannot set an output "
+            "that is a fifo, as there is no buffer to store it to");
+      }
+      new_outputs.push_back(output);
+    }
+
+    const unsigned num_inputs = generic_op.getNumDpsInputs();
+    mlir::WalkResult reads_claimed = if_op->walk([&](mlir::Operation* op) {
+      for (mlir::Value operand : op->getOperands()) {
+        for (unsigned r = 0; r < claimed_outputs.size(); ++r) {
+          if (claimed_outputs[r] &&
+              operand == generic_op.getRegion().front().getArgument(
+                             num_inputs + r)) {
+            return mlir::WalkResult::interrupt();
+          }
+        }
+      }
+      return mlir::WalkResult::advance();
+    });
+    if (reads_claimed.wasInterrupted()) {
+      return if_op.emitError(
+          "an scf.if in a linalg.generic body reads an output that an earlier "
+          "scf.if sets, which it would see already updated");
+    }
+    for (const unsigned output : new_outputs) claimed_outputs[output] = true;
+    return mlir::success();
+  }
+
+  /// Lowers an scf.if in a generic body to a result-less scf.if that stores
+  /// what it yields to the outputs' buffers, inside the branch that yields it.
+  ///
+  ///   %c = scf.if %first -> f16 {              scf.if %first {
+  ///     %n = arith.addf %acc, %one      ==>      %acc' = agen.vector_load %buf
+  ///     scf.yield %n                             %n = vectorchain.binary add
+  ///   } else { scf.yield %acc }                  agen.vector_store %n, %buf
+  ///   linalg.yield ..., %c, ...                }
+  ///
+  /// A branch that yields the output's own accumulator changes nothing, so it
+  /// stores nothing, and a branch left with nothing in it is dropped. The
+  /// condition is not a value the body made, so it is used as it is.
+  ///
+  /// Each vector a branch reads from a buffer is loaded again inside the
+  /// branch. One loaded above the scf.if and used in it would stay live across
+  /// the branch, which later lowering does not support once there is an else,
+  /// and the buffer holds the same value either way.
+  ///
+  /// The scf.if is left in the body; it goes with the generic.
+  mlir::LogicalResult lowerIfInBody(
+      mlir::scf::IfOp if_op, mlir::linalg::GenericOp generic_op,
+      mlir::linalg::YieldOp yield_op, llvm::ArrayRef<mlir::Value> dest_buffers,
+      llvm::SmallVectorImpl<bool>& written,
+      const std::function<mlir::LogicalResult(mlir::Operation*)>& lower_op,
+      mlir::PatternRewriter& rewriter) const {
+    const mlir::Location loc = if_op.getLoc();
+
+    // The buffer \p vec was loaded from, when it is a whole-buffer load of one
+    // of the generic's own operands made before the scf.if. It is found from
+    // the load itself and not remembered when the load is made: this pattern
+    // can be tried again after failing part-way, and the second try finds the
+    // body already reading the loaded vectors.
+    auto loaded_from = [&](mlir::Value vec) -> mlir::Value {
+      auto load = vec.getDefiningOp<mlir::agen::VectorLoadOp>();
+      if (!load) return nullptr;
+      if (generic_op->isAncestor(load)) return nullptr;
+      for (mlir::OpOperand& operand : generic_op->getOpOperands()) {
+        if (operand.get() == load.getMemRef()) return operand.get();
+      }
+      return nullptr;
+    };
+
+    llvm::SmallVector<unsigned> result_output;
+    for (mlir::OpResult result : if_op.getResults()) {
+      result_output.push_back(result.getUses().begin()->getOperandNumber());
+    }
+
+    mlir::OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(generic_op);
+    auto new_if = mlir::scf::IfOp::create(
+        rewriter, loc, /*resultTypes=*/mlir::TypeRange{}, if_op.getCondition(),
+        /*withElseRegion=*/true);
+
+    auto lower_branch = [&](mlir::Region& old_region,
+                            mlir::Region& new_region) -> mlir::LogicalResult {
+      if (old_region.empty()) return mlir::success();
+      mlir::Block& old_block = old_region.front();
+      mlir::Block& new_block = new_region.front();
+      mlir::Operation* new_end = new_block.getTerminator();
+      auto old_yield =
+          mlir::cast<mlir::scf::YieldOp>(old_block.getTerminator());
+
+      // A result that is its output's accumulator, unchanged, is already in the
+      // buffer. This has to be read before the uses below are replaced.
+      llvm::SmallVector<bool> unchanged;
+      for (auto [i, r] : llvm::enumerate(result_output)) {
+        unchanged.push_back(loaded_from(old_yield.getOperand(i)) ==
+                            dest_buffers[r]);
+      }
+
+      llvm::SmallVector<mlir::Operation*> ops;
+      for (mlir::Operation& op : old_block.without_terminator()) {
+        ops.push_back(&op);
+      }
+      for (mlir::Operation* op : ops) rewriter.moveOpBefore(op, new_end);
+
+      llvm::DenseMap<mlir::Value, mlir::Value> reloaded;
+      auto reload = [&](mlir::Value vec) -> mlir::Value {
+        const mlir::Value buffer = loaded_from(vec);
+        if (!buffer) return vec;
+        if (const auto done = reloaded.find(vec); done != reloaded.end()) {
+          return done->second;
+        }
+        mlir::OpBuilder::InsertionGuard load_guard(rewriter);
+        rewriter.setInsertionPointToStart(&new_block);
+        mlir::Value fresh = scheduler::emitVectorLoad(
+            rewriter, loc, mlir::cast<mlir::VectorType>(vec.getType()),
+            buffer);
+        reloaded[vec] = fresh;
+        return fresh;
+      };
+
+      for (mlir::Operation* op : ops) {
+        for (mlir::OpOperand& operand : op->getOpOperands()) {
+          const mlir::Value fresh = reload(operand.get());
+          if (fresh == operand.get()) continue;
+          rewriter.modifyOpInPlace(op, [&] { operand.set(fresh); });
+        }
+      }
+
+      for (mlir::Operation* op : ops) {
+        rewriter.setInsertionPoint(new_end);
+        if (mlir::failed(lower_op(op))) return mlir::failure();
+      }
+
+      rewriter.setInsertionPoint(new_end);
+      for (auto [i, r] : llvm::enumerate(result_output)) {
+        if (unchanged[i]) continue;
+        const mlir::Value yielded = reload(old_yield.getOperand(i));
+        if (!llvm::isa<mlir::VectorType>(yielded.getType())) {
+          return if_op.emitError(
+              "an scf.if result in a linalg.generic body is not a vector once "
+              "lowered, so it cannot be stored to its output");
+        }
+        scheduler::emitVectorStore(rewriter, loc, yielded, dest_buffers[r]);
+      }
+      return mlir::success();
+    };
+
+    if (mlir::failed(lower_branch(if_op.getThenRegion(),
+                                  new_if.getThenRegion())) ||
+        mlir::failed(lower_branch(if_op.getElseRegion(),
+                                  new_if.getElseRegion()))) {
+      return mlir::failure();
+    }
+
+    // An else with nothing in it is not kept: it is a branch that does
+    // something as far as the later passes can tell.
+    mlir::Block& else_block = new_if.getElseRegion().front();
+    if (llvm::hasSingleElement(else_block)) rewriter.eraseBlock(&else_block);
+
+    for (const unsigned r : result_output) written[r] = true;
     return mlir::success();
   }
 
