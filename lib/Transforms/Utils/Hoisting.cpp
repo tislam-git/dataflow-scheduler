@@ -171,16 +171,19 @@ auto visitRestrictedUsersIn(
         visitor) -> llvm::LogicalResult {
   // Process just the users, since the location is restricted.
   for (auto* const user : restricted.getUsers()) {
-    if (llvm::isa<mlir::ViewLikeOpInterface>(user)) {
-      // There are potentially aliasing values.
-      LDBG() << "giving up on " << restricted;
-      LDBG() << "  potential alias via "
-             << mlir::OpWithFlags(user, kSkipRegions);
-      return llvm::failure();
-    }
-
     if (user->getParentRegion()->isProperAncestor(region)) {
       // User is outside the region.
+      continue;
+    }
+
+    if (auto view = llvm::dyn_cast<mlir::ViewLikeOpInterface>(user)) {
+      // Check users of the view's results for effects on the aliased location.
+      for (auto result : view->getResults()) {
+        if (failed(
+                visitRestrictedUsersIn<Effects...>(result, region, visitor))) {
+          return llvm::failure();
+        }
+      }
       continue;
     }
 
