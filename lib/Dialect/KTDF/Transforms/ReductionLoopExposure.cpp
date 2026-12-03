@@ -1107,16 +1107,25 @@ struct ReductionLoopExposurePass
     // k-iterations.
     SmallVector<Value> final_results(results);
 
+    // Clone `generic_op` and rewire its FIFO-fed operand and carried outs by
+    // operand position.  An IRMapping keyed on the operand Value is wrong here:
+    // canonicalization uniques identical constants, so two outs of the generic
+    // (e.g. two zero-initialised accumulators of the same type) can be the very
+    // same Value, and a Value-keyed map would send both to one carried
+    // iter_arg.
+    auto clone_with_carries = [&]() {
+      auto cloned = cast<linalg::GenericOp>(
+          body_builder.clone(*generic_op.getOperation()));
+      cloned->setOperand(fifo_in_operand, slice.getResult());
+      for (unsigned r : carried)
+        cloned.getDpsInitsMutable()[r].set(carries[carry_idx[r]]);
+      return cloned;
+    };
+
     if (!has_output_only_loops) {
       // No output-only loops: clone the generic directly in the expert loop,
       // exactly as before.
-      IRMapping mapping;
-      mapping.map(getFifoInOperand(generic_op, fifo_in_operand),
-                  slice.getResult());
-      for (unsigned r : carried)
-        mapping.map(generic_op.getOutputs()[r], carries[carry_idx[r]]);
-      auto new_generic = cast<linalg::GenericOp>(
-          body_builder.clone(*generic_op.getOperation(), mapping));
+      auto new_generic = clone_with_carries();
       if (fifo_in_is_out)
         new_generic.getResult(fifo_in_result).setType(one_row_tensor_type);
       for (unsigned r : carried)
@@ -1124,13 +1133,7 @@ struct ReductionLoopExposurePass
     } else {
       // Output-only dims present: tile the generic with tile_size = 1 for
       // output-only reduction dims using mlir::linalg::tileLinalgOp.
-      IRMapping mapping;
-      mapping.map(getFifoInOperand(generic_op, fifo_in_operand),
-                  slice.getResult());
-      for (unsigned r : carried)
-        mapping.map(generic_op.getOutputs()[r], carries[carry_idx[r]]);
-      auto cloned_generic = cast<linalg::GenericOp>(
-          body_builder.clone(*generic_op.getOperation(), mapping));
+      auto cloned_generic = clone_with_carries();
       if (fifo_in_is_out)
         cloned_generic.getResult(fifo_in_result).setType(one_row_tensor_type);
 
