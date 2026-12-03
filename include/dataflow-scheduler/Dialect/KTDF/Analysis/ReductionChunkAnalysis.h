@@ -20,8 +20,10 @@
 // a per-chunk byte budget, determine the minimum number of sequential chunks
 // needed so that each chunk fits within the budget.
 //
-// The analysis inspects the static element type and shape of the first input
-// tensor.  It finds the smallest integer N ≥ 1 such that:
+// The analysis inspects the static element type and shape of the data operand
+// (the operand fed from the input FIFO: the first input, or the FIFO-fed
+// outs() operand of a generic with no inputs).  It finds the smallest integer
+// N ≥ 1 such that:
 //   (total_input_bytes / N) ≤ chunk_size_threshold
 //
 // If no such N exists (e.g. the tensor has dynamic dimensions, or the
@@ -30,7 +32,8 @@
 //
 // Example usage:
 //   ReductionChunkResult result =
-//       analyzeReductionChunks(generic_op, /*threshold_bytes=*/1 << 20);
+//       analyzeReductionChunks(generic_op, data_operand,
+//                              /*threshold_bytes=*/1 << 20);
 //   if (result) {
 //     unsigned n = result->num_chunks;
 //     ArrayRef<int64_t> sizes = result->chunk_sizes;
@@ -71,14 +74,16 @@ struct ReductionChunkResult {
 ///
 /// Returns std::nullopt when:
 ///   - the generic has no reduction iterators
-///   - the first input tensor has a dynamic dimension
+///   - the data operand has a dynamic dimension
 ///   - the element type has no fixed bit-width (e.g. index type)
 ///   - no valid N ≤ product-of-reduction-dim-sizes satisfies both constraints
 ///
 /// \param generic_op        The linalg.generic to analyse.
+/// \param data_operand      The operand fed from the input FIFO.
 /// \param chunk_size_threshold  Per-chunk budget in bytes (default 1 MiB).
 std::optional<ReductionChunkResult> analyzeReductionChunks(
-    linalg::GenericOp generic_op, int64_t chunk_size_threshold = 1 << 20);
+    linalg::GenericOp generic_op, Value data_operand,
+    int64_t chunk_size_threshold = 1 << 20);
 
 /// Distribute `chunk_size` across the reduction loop dims `reduction_dims` of
 /// `generic_op` using a GCD-based outer-to-inner strategy.

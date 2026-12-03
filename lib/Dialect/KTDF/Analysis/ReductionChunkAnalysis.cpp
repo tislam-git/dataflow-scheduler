@@ -34,7 +34,8 @@ using namespace mlir;
 using namespace mlir::ktdf;
 
 std::optional<ReductionChunkResult> mlir::ktdf::analyzeReductionChunks(
-    linalg::GenericOp generic_op, int64_t chunk_size_threshold) {
+    linalg::GenericOp generic_op, Value data_operand,
+    int64_t chunk_size_threshold) {
   // Collect reduction dimension indices.
   SmallVector<unsigned> reduction_dims;
   generic_op.getReductionDims(reduction_dims);
@@ -43,11 +44,10 @@ std::optional<ReductionChunkResult> mlir::ktdf::analyzeReductionChunks(
     return std::nullopt;
   }
 
-  // Inspect the first input tensor.
-  const auto input_type =
-      dyn_cast<RankedTensorType>(generic_op.getInputs().front().getType());
+  // Inspect the data operand.
+  const auto input_type = dyn_cast<RankedTensorType>(data_operand.getType());
   if (!input_type) {
-    LDBG(1) << "first input is not a ranked tensor";
+    LDBG(1) << "data operand is not a ranked tensor";
     return std::nullopt;
   }
 
