@@ -666,7 +666,16 @@ static void removeUnusedIterArgChain(ArrayRef<BlockArgument> acc_iter_args,
       // Block arg 0 of an scf.for is the induction variable; iter_args start
       // at index 1, so subtract 1 to get the iter_arg slot index.
       const unsigned iter_idx = iter_arg.getArgNumber() - 1;
-      dropped.insert(iter_idx);
+      // Each iter_arg slot must be dropped at most once.  Seeing a slot twice
+      // means two accumulators were threaded through one iter_arg upstream
+      // (typically two outs that were the same SSA value, e.g. uniqued
+      // identical constants, collapsed onto one carry), which would leave the
+      // other slot's yield un-stripped and the rebuilt loop ill-typed.
+      [[maybe_unused]] const bool newly_dropped =
+          dropped.insert(iter_idx).second;
+      assert(newly_dropped &&
+             "removeUnusedIterArgChain: iter_arg slot dropped twice; two "
+             "accumulators share one loop-carried value");
 
       // The init is what this accumulator advances to next.
       next.push_back(for_op.getInits()[iter_idx]);
