@@ -79,6 +79,14 @@ namespace {
     return true;
   }
 
+  // Accept 'linalg.index' and the guard built on it: an integer compare feeding
+  // an 'scf.if' (e.g. "first iteration of the reduction dim"). Later passes
+  // replace the index with the loop IV and lower the guard.
+  if (mlir::isa<mlir::linalg::IndexOp, mlir::arith::CmpIOp, mlir::scf::IfOp,
+                mlir::scf::YieldOp>(op)) {
+    return true;
+  }
+
   // Reject everything else.
   return false;
 }
