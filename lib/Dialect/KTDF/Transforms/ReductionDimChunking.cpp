@@ -308,16 +308,24 @@ struct ReductionDimChunkingPass
     // ------------------------------------------------------------------
     ReductionChunkResult reduction_chunk;
 
+    // The operand fed from the input FIFO: the first input, or, for a generic
+    // with no inputs (e.g. a top-k that updates its data in place), the
+    // FIFO-fed outs() operand.
+    std::optional<unsigned> data_idx = findFifoInOperandIdx(generic_op);
+    if (!data_idx) {
+      LDBG(1) << PASS_NAME ": no FIFO data operand — skipping";
+      return success();
+    }
+    const Value data_operand = getFifoInOperand(generic_op, *data_idx);
+
     // Chunk sizes are chosen in loop space; rewriteComputeStage maps each
-    // chunked loop dim to the first-input dim it indexes.
+    // chunked loop dim to the data-operand dim it indexes.
     generic_op.getReductionDims(reduction_chunk.reduction_dims);
 
     // The SIMD dims: the reduction dims behind the trailing input axes that
     // hold one SIMD vector. They are reduced in place, so never chunked.
     const int64_t simd_elements = scheduler::getVectorLanes(
-        cast<ShapedType>(generic_op.getInputs().front().getType())
-            .getElementType(),
-        compute_);
+        cast<ShapedType>(data_operand.getType()).getElementType(), compute_);
     FailureOr<SmallVector<unsigned>> found_simd_dims = findReductionSimdDims(
         generic_op, simd_elements,
         [&] { return generic_op.emitError(PASS_NAME) << ": "; });
@@ -339,7 +347,8 @@ struct ReductionDimChunkingPass
         return success();
       }
 
-      auto result = analyzeReductionChunks(generic_op, chunkSizeThreshold);
+      auto result =
+          analyzeReductionChunks(generic_op, data_operand, chunkSizeThreshold);
       if (!result) {
         inner_pipeline.emitError(PASS_NAME
                                  ": ReductionChunkAnalysis could not infer "
@@ -446,8 +455,7 @@ struct ReductionDimChunkingPass
     // Mapping a loop dim to the input dim it indexes needs a projected
     // permutation.  Checked only once a chunk is needed, so that a reduction
     // that is left as it is (e.g. a small convolution) is not rejected.
-    AffineMap input_map =
-        generic_op.getMatchingIndexingMap(generic_op.getDpsInputOperand(0));
+    AffineMap input_map = generic_op.getIndexingMapsArray()[*data_idx];
     if (!input_map.isProjectedPermutation())
       return inner_pipeline.emitError(PASS_NAME)
              << ": the first input of the reduction is not indexed by a "
@@ -455,7 +463,8 @@ struct ReductionDimChunkingPass
 
     // The rewrite can chunk a single input. With more inputs the others would
     // stay whole while the reduction reads them chunk by chunk, so the pass
-    // rejects the reduction instead of transforming it.
+    // rejects the reduction instead of transforming it. A generic with no
+    // inputs carries its FIFO data in outs(), which the rewrite cannot chunk.
     if (generic_op.getNumDpsInputs() != 1)
       return generic_op.emitError(PASS_NAME)
              << ": a reduction with " << generic_op.getNumDpsInputs()
