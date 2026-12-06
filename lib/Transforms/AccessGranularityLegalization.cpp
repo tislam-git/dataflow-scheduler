@@ -105,35 +105,82 @@ static scheduler::ResourceType resolveUnitKind(
   return mlir::dyn_cast<scheduler::ResourceType>(units->getValue().front());
 }
 
-/// Compute the smallest legal transfer granularity in elements that covers
-/// @p elements of @p elem_type from/to @p memory_space using @p feature .
+/// The access granularity of a transfer and the size it must be widened to.
+struct Granularity {
+  /// Elements moved by one hardware access; the transfer is covered by
+  /// repeating it.  Stored as `dataflow_scheduler.access_granularity`.
+  int64_t granule;
+  /// Elements the transfer must move to satisfy the hardware, >= the
+  /// requested elements.  Greater only when widening is needed.
+  int64_t required;
+};
+
+/// Compute the access granularity in elements for a transfer of @p sizes of
+/// @p elem_type from/to @p memory_space using @p feature .
+///
+/// Transfer sizes are in elements; the arch graph uses words (where
+/// word_size is in bytes).  Two cases:
+///   - The request fits in a single access (fitAccess): that access is the
+///     granule, and the transfer is widened to it if it is smaller.
+///   - The request is wider than every access: the granule is the largest
+///     access that evenly tiles the innermost dimension (fitLargestAccess),
+///     and no widening is needed.  Tiling the innermost dimension (rather
+///     than the total) is what DFIR lowering requires to split the transfer.
+///
+/// Falls back to the whole transfer when no granularity information applies.
 template <typename FeatureT>
-static int64_t computeGranularity(int64_t elements, mlir::Type elem_type,
-                                  mlir::Attribute memory_space,
-                                  FeatureT feature) {
-  if (!feature || !memory_space) return elements;
+static Granularity computeGranularity(llvm::ArrayRef<int64_t> sizes,
+                                      mlir::Type elem_type,
+                                      mlir::Attribute memory_space,
+                                      FeatureT feature) {
+  const int64_t elements = std::accumulate(sizes.begin(), sizes.end(),
+                                           int64_t{1}, std::multiplies<>());
+  const Granularity fallback{elements, elements};
+  if (!feature || !memory_space) return fallback;
 
   auto granularity_list = feature.getAccessGranularity(memory_space);
-  if (!granularity_list) return elements;
+  if (!granularity_list) return fallback;
 
   const size_t word_size = feature.getWordSize(memory_space);
-  if (word_size == 0) return elements;
+  if (word_size == 0) return fallback;
 
   const size_t elem_bytes =
       (static_cast<size_t>(elem_type.getIntOrFloatBitWidth()) + 7) / 8;
-  if (elem_bytes == 0) return elements;
+  if (elem_bytes == 0) return fallback;
+
+  // Converts an access to elements, or 0 if it does not hold whole elements.
+  auto to_elements = [&](mlir::ktdf_arch::AccessGranularityAttr access) {
+    const size_t bytes = access.getSizeInWords() * word_size;
+    return bytes % elem_bytes == 0 ? static_cast<int64_t>(bytes / elem_bytes)
+                                   : int64_t{0};
+  };
 
   // How many bus words are needed to cover all requested bytes?
   const size_t bytes_requested = static_cast<size_t>(elements) * elem_bytes;
   const size_t words_requested = (bytes_requested + word_size - 1) / word_size;
 
-  auto best = granularity_list.fitAccess(words_requested);
-  if (!best) return elements;
+  // The request fits in one access: use it, widening if needed.
+  if (auto best = granularity_list.fitAccess(words_requested)) {
+    const int64_t granule = to_elements(best);
+    if (granule == 0) return fallback;
+    const int64_t required = std::max(granule, elements);
+    return {required, required};
+  }
 
-  const size_t granule_bytes = best.getSizeInWords() * word_size;
-  const int64_t granule_elements =
-      static_cast<int64_t>(granule_bytes / elem_bytes);
-  return std::max(granule_elements, elements);
+  // The request is wider than any access: tile the innermost dimension.
+  const size_t inner_bytes = static_cast<size_t>(sizes.back()) * elem_bytes;
+  if (inner_bytes % word_size == 0) {
+    if (auto tile =
+            granularity_list.fitLargestAccess(inner_bytes / word_size)) {
+      if (const int64_t granule = to_elements(tile); granule != 0)
+        return {granule, elements};
+    }
+  }
+
+  LDBG(1) << "no access tiles the innermost dimension of " << sizes.back()
+          << " elements; using the whole transfer of " << elements
+          << " elements as the access granularity";
+  return fallback;
 }
 
 /// Widen the innermost source and destination sizes of @p transfer from
@@ -177,11 +224,11 @@ static mlir::LogicalResult widenTransfer(mlir::RewriterBase& rewriter,
 
 struct MemRefTransferInfo {
   int64_t elements;
-  int64_t required_elements;
+  Granularity granularity;
 };
 
-/// Computes the requested and required elements for a memref operand given its
-/// static transfer sizes and target unit feature.
+/// Computes the requested elements and access granularity for a memref
+/// operand given its static transfer sizes and target unit feature.
 template <typename FeatureT>
 static std::optional<MemRefTransferInfo> getMemRefTransferGranularity(
     mlir::Value memref, std::optional<llvm::ArrayRef<int64_t>> static_sizes,
@@ -197,10 +244,10 @@ static std::optional<MemRefTransferInfo> getMemRefTransferGranularity(
   const int64_t elements =
       std::accumulate(static_sizes->begin(), static_sizes->end(), int64_t{1},
                       std::multiplies<>());
-  const int64_t required_elements = computeGranularity(
-      elements, memref_type.getElementType(), memory_space, feature);
+  const Granularity granularity = computeGranularity(
+      *static_sizes, memref_type.getElementType(), memory_space, feature);
 
-  return MemRefTransferInfo{elements, required_elements};
+  return MemRefTransferInfo{elements, granularity};
 }
 
 /// Inspect @p transfer and set/widen its access granularity to the unit's
@@ -223,15 +270,15 @@ static mlir::LogicalResult legalizeTransfer(
     if (!info) return mlir::success();
 
     // Set/refine the access granularity attribute on the transfer.
-    scheduler::setAccessGranularity(transfer, info->required_elements);
+    scheduler::setAccessGranularity(transfer, info->granularity.granule);
 
     // Leave splat widening to splat-legalization.
     if (transfer.getTransferMode() == mlir::ktdf::TransferMode::Splat)
       return mlir::success();
 
-    if (info->required_elements <= info->elements) return mlir::success();
+    if (info->granularity.required <= info->elements) return mlir::success();
 
-    return widenTransfer(rewriter, transfer, info->required_elements);
+    return widenTransfer(rewriter, transfer, info->granularity.required);
   }
 
   // Handle units with store feature (memref destination).
@@ -245,16 +292,17 @@ static mlir::LogicalResult legalizeTransfer(
                                              store_feature);
     if (!info) return mlir::success();
 
-    if (info->required_elements > info->elements) {
+    if (info->granularity.required > info->elements) {
       return transfer.emitError()
              << "store transfer of " << info->elements
              << " elements cannot satisfy the hardware store access "
                 "granularity of "
-             << info->required_elements << " elements without write-widening";
+             << info->granularity.required
+             << " elements without write-widening";
     }
 
     // Set/refine the access granularity attribute on the store transfer.
-    scheduler::setAccessGranularity(transfer, info->required_elements);
+    scheduler::setAccessGranularity(transfer, info->granularity.granule);
     return mlir::success();
   }
 
